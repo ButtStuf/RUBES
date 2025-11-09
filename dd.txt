@@ -1,0 +1,5 @@
+
+$src = "C:\Users\rpact\Downloads\dolphin-mistral-24b-venice-edition.Q6_K.gguf"
+$new = "C:\RUBES\models\venice\dolphin-mistral-24b-venice-edition.Q6_K.gguf"
+New-Item -ItemType Directory -Force -Path "C:\RUBES\models\venice" | Out-Null
+Move-Item -Force $src $new

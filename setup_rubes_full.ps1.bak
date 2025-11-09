@@ -1,0 +1,438 @@
+# C:\RUBES\setup_rubes_full.ps1
+# Local agent stack: Qdrant + {Dolphin, Mistral/Mixtral, Venice} + Orchestrator
+# Supports GPU + safetensors via vLLM, or CPU/GGUF via llama.cpp server
+
+$ErrorActionPreference = 'Stop'
+
+function Info($m){ Write-Host "[INFO] $m" -ForegroundColor Cyan }
+function Warn($m){ Write-Host "[WARN] $m" -ForegroundColor Yellow }
+function Err ($m){ Write-Host "[ERR ] $m" -ForegroundColor Red }
+
+# -------------------
+# User options
+# -------------------
+# Pick one: 'safetensors' (GPU via vLLM) or 'gguf' (CPU/GPU via llama.cpp)
+$ModelFormat = 'safetensors'     # 'safetensors' or 'gguf'
+# Use GPU? vLLM requires NVIDIA GPU. llama.cpp can run CPU-only if $UseGPU=$false.
+$UseGPU = $true
+
+# Model sources. Edit to your preferred models if you want downloads automated.
+# SAFETENSORS (Hugging Face direct file URLs; change as needed):
+$Dolphin_URL_ST  = ''  # e.g., https://huggingface.co/.../dolphin-2.6-mistral-7b-instruct.safetensors
+$Mistral_URL_ST  = ''  # e.g., https://huggingface.co/.../Mixtral-8x7B-Instruct.Qwen2.safetensors
+$Venice_URL_ST   = ''  # e.g., https://huggingface.co/.../mistral-13b-reasoner.safetensors
+$Tok_URL_ST      = ''  # optional tokenizer.json shared URL if not in repo zips
+
+# GGUF (llama.cpp format):
+$Dolphin_URL_GGUF = '' # e.g., https://huggingface.co/.../dolphin-2.6-mistral-7b.Q4_K_M.gguf
+$Mistral_URL_GGUF = '' # e.g., https://huggingface.co/.../mixtral-8x7b-instruct.Q4_K_M.gguf
+$Venice_URL_GGUF  = '' # e.g., https://huggingface.co/.../mistral-13b-reasoner.Q4_K_M.gguf
+
+# If you already have models locally, leave URLs blank and put files in:
+#   C:\RUBES\models\dolphin\  C:\RUBES\models\mistral\  C:\RUBES\models\venice\
+
+# -------------------
+# Paths
+# -------------------
+$ROOT     = 'C:\RUBES'
+$MODELS   = Join-Path $ROOT 'models'
+$MDolphin = Join-Path $MODELS 'dolphin'
+$MMistral = Join-Path $MODELS 'mistral'
+$MVenice  = Join-Path $MODELS 'venice'
+$Prompts  = Join-Path $ROOT 'prompts'
+$Configs  = Join-Path $ROOT 'configs'
+$ComposeD = Join-Path $ROOT 'compose'
+$ComposeF = Join-Path $ComposeD 'docker-compose.core.yml'
+$OrchD    = Join-Path $ROOT 'orchestrator'
+$DataQ    = Join-Path $ROOT 'data\qdrant'
+
+# -------------------
+# Create directories
+# -------------------
+Info "Creating directories"
+New-Item -ItemType Directory -Force -Path $MODELS,$MDolphin,$MMistral,$MVenice,$Prompts,$Configs,$ComposeD,$OrchD,$DataQ | Out-Null
+
+# -------------------
+# Helpers
+# -------------------
+function New-IfMissing([string]$path,[string]$content){
+  if(-not (Test-Path $path)){
+    $content | Set-Content -Path $path -Encoding UTF8
+    Info "Created $path"
+  } else {
+    Info "Exists  $path"
+  }
+}
+function Has-Weights([string]$dir){
+  if(-not (Test-Path $dir)){ return $false }
+  $any = Get-ChildItem -Path $dir -Recurse -File -Include *.safetensors,*.bin,*.gguf -ErrorAction SilentlyContinue | Select-Object -First 1
+  return [bool]$any
+}
+function Download-IfMissing([string]$url,[string]$dst){
+  if([string]::IsNullOrWhiteSpace($url)){ return }
+  if(Test-Path $dst){ Info "Exists  $dst"; return }
+  Info "Downloading -> $dst"
+  try {
+    Invoke-WebRequest -Uri $url -OutFile $dst -UseBasicParsing
+    Info "Downloaded $dst"
+  } catch {
+    Err "Download failed: $url"
+    throw
+  }
+}
+
+# -------------------
+# Configs and prompts
+# -------------------
+$routerYaml = @"
+rules:
+  - if: 'tokens < 1200 and not needs_tools'
+    model: dolphin
+  - if: 'needs_tools or code_present or citations_needed'
+    model: mistral
+  - if: 'is_planning or is_critique'
+    model: venice
+models:
+  dolphin:
+    endpoint: 'http://localhost:8001/v1'
+    name: 'dolphin'
+  mistral:
+    endpoint: 'http://localhost:8002/v1'
+    name: 'mixtral-8x7b-instruct'
+  venice:
+    endpoint: 'http://localhost:8003/v1'
+    name: 'mistral-13b-reasoner'
+"@
+$agentYaml = @"
+privacy: { egress: deny, telemetry: off }
+retrieval: { top_k: 6, chunk_tokens: 800, recency_days: 30, reranker: bge-reranker-tiny }
+memory: { store: qdrant, url: 'http://localhost:6333', collection: rubes_mem }
+tools: { registry: './configs/mcp-tools.yaml' }
+prompts:
+  system:      './prompts/system.txt'
+  planner:     './prompts/planner.txt'
+  synthesizer: './prompts/synthesizer.txt'
+  critic:      './prompts/critic.txt'
+router: './configs/router.yaml'
+"@
+$mcpToolsYaml = @"
+tools:
+  - name: python.run
+    endpoint: http://localhost:7001
+    schema:
+      type: object
+      properties: { code: { type: string } }
+      required: [code]
+    limits: { cpu_ms: 5000, mem_mb: 512, write: false }
+  - name: browser.navigate
+    endpoint: http://localhost:7002
+    schema:
+      type: object
+      properties: { url: { type: string, pattern: '^http://localhost' } }
+      required: [url]
+    limits: { network: ['localhost'], headless: true }
+  - name: docs.read_pdf
+    endpoint: http://localhost:7003
+    schema:
+      type: object
+      properties: { path: { type: string } }
+      required: [path]
+    limits: { read_paths: ['C:/RUBES/data/'], write: false }
+"@
+$retrievalYaml = @"
+embed_model: e5-small-instruct
+qdrant: { url: 'http://localhost:6333', collection: rubes_mem }
+policy: { top_k: 6, rerank: true, max_context_tokens: 6000 }
+"@
+$systemTxt=@"
+You are a private local AI orchestrator. No external network. Follow JSON schemas. Refuse unapproved egress. Cite sources from RAG only.
+"@
+$plannerTxt=@"
+Plan minimal tool steps in strict JSON: {"steps":[...],"limits":{"max_tools":4,"max_exec_ms":20000},"success_criteria":["citations>=2"]}. Use only registered tools.
+"@
+$synthTxt=@"
+Write concise answers using provided tool outputs and retrieved snippets. Include inline citations [S1], [S2]. No new tools. No external links.
+"@
+$criticTxt=@"
+Checklist: JSON validity, policy, math, citations present, PII redaction. Output fixed final text only.
+"@
+
+New-IfMissing (Join-Path $Configs 'router.yaml')     $routerYaml
+New-IfMissing (Join-Path $Configs 'agent.yaml')      $agentYaml
+New-IfMissing (Join-Path $Configs 'mcp-tools.yaml')  $mcpToolsYaml
+New-IfMissing (Join-Path $Configs 'retrieval.yaml')  $retrievalYaml
+New-IfMissing (Join-Path $Prompts 'system.txt')      $systemTxt
+New-IfMissing (Join-Path $Prompts 'planner.txt')     $plannerTxt
+New-IfMissing (Join-Path $Prompts 'synthesizer.txt') $synthTxt
+New-IfMissing (Join-Path $Prompts 'critic.txt')      $criticTxt
+
+# -------------------
+# Optional model downloads
+# -------------------
+if($ModelFormat -eq 'safetensors'){
+  if($Dolphin_URL_ST){ Download-IfMissing $Dolphin_URL_ST (Join-Path $MDolphin 'model.safetensors') }
+  if($Mistral_URL_ST){ Download-IfMissing $Mistral_URL_ST (Join-Path $MMistral 'model.safetensors') }
+  if($Venice_URL_ST ){ Download-IfMissing $Venice_URL_ST  (Join-Path $MVenice  'model.safetensors') }
+  if($Tok_URL_ST){
+    Download-IfMissing $Tok_URL_ST (Join-Path $MDolphin 'tokenizer.json')
+    Download-IfMissing $Tok_URL_ST (Join-Path $MMistral 'tokenizer.json')
+    Download-IfMissing $Tok_URL_ST (Join-Path $MVenice  'tokenizer.json')
+  }
+} elseif($ModelFormat -eq 'gguf'){
+  if($Dolphin_URL_GGUF){ Download-IfMissing $Dolphin_URL_GGUF (Join-Path $MDolphin 'model.gguf') }
+  if($Mistral_URL_GGUF){ Download-IfMissing $Mistral_URL_GGUF (Join-Path $MMistral 'model.gguf') }
+  if($Venice_URL_GGUF ){ Download-IfMissing $Venice_URL_GGUF  (Join-Path $MVenice  'model.gguf') }
+} else {
+  Err "Unknown ModelFormat: $ModelFormat"
+  exit 1
+}
+
+# -------------------
+# Compose content
+# -------------------
+$composeBase = @"
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports: ["6333:6333"]
+    volumes: ["C:/RUBES/data/qdrant:/qdrant/storage"]
+"@
+
+$composeVLLM_D = @"
+  vllm-dolphin:
+    image: vllm/vllm-openai:latest
+    command: ["--model","/models/dolphin","--served-model-name","dolphin","--max-model-len","8192","--gpu-memory-utilization","0.90"]
+    ports: ["8001:8000"]
+    volumes: ["C:/RUBES/models/dolphin:/models/dolphin:ro"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: ["gpu"]
+"@
+$composeVLLM_M = @"
+  vllm-mistral:
+    image: vllm/vllm-openai:latest
+    command: ["--model","/models/mistral","--served-model-name","mixtral-8x7b-instruct","--max-model-len","32768","--gpu-memory-utilization","0.92","--enable-chunked-prefill","true"]
+    ports: ["8002:8000"]
+    volumes: ["C:/RUBES/models/mistral:/models/mistral:ro"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: ["gpu"]
+"@
+$composeVLLM_V = @"
+  vllm-venice:
+    image: vllm/vllm-openai:latest
+    command: ["--model","/models/venice","--served-model-name","mistral-13b-reasoner","--max-model-len","16384","--gpu-memory-utilization","0.90"]
+    ports: ["8003:8000"]
+    volumes: ["C:/RUBES/models/venice:/models/venice:ro"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: ["gpu"]
+"@
+
+# llama.cpp servers for GGUF
+$composeLLCPP_D = @"
+  llcpp-dolphin:
+    image: ghcr.io/ggerganov/llama.cpp:server
+    command: ["-m","/models/dolphin/model.gguf","--host","0.0.0.0","--port","8001","--ctx-size","8192","--parallel","4"]
+    ports: ["8001:8001"]
+    volumes: ["C:/RUBES/models/dolphin:/models/dolphin:ro"]
+"@
+$composeLLCPP_M = @"
+  llcpp-mistral:
+    image: ghcr.io/ggerganov/llama.cpp:server
+    command: ["-m","/models/mistral/model.gguf","--host","0.0.0.0","--port","8002","--ctx-size","32768","--parallel","4"]
+    ports: ["8002:8002"]
+    volumes: ["C:/RUBES/models/mistral:/models/mistral:ro"]
+"@
+$composeLLCPP_V = @"
+  llcpp-venice:
+    image: ghcr.io/ggerganov/llama.cpp:server
+    command: ["-m","/models/venice/model.gguf","--host","0.0.0.0","--port","8003","--ctx-size","16384","--parallel","4"]
+    ports: ["8003:8003"]
+    volumes: ["C:/RUBES/models/venice:/models/venice:ro"]
+"@
+
+# -------------------
+# Decide which services to include
+# -------------------
+$hasDolphin = Has-Weights $MDolphin
+$hasMistral = Has-Weights $MMistral
+$hasVenice  = Has-Weights $MVenice
+
+Info "ModelFormat: $ModelFormat"
+Info "UseGPU: $UseGPU"
+Info ("Dolphin weights: " + (if($hasDolphin){'found'}else{'missing'}))
+Info ("Mistral/Mixtral weights: " + (if($hasMistral){'found'}else{'missing'}))
+Info ("Venice weights: " + (if($hasVenice){'found'}else{'missing'}))
+
+$composeBase | Set-Content -Path $ComposeF -Encoding UTF8
+
+if($ModelFormat -eq 'safetensors'){
+  if(-not $UseGPU){ Warn "vLLM needs GPU. Set UseGPU=$true or switch ModelFormat='gguf'"; }
+  if($hasDolphin){ Add-Content -Path $ComposeF -Value $composeVLLM_D } else { Warn "Skipping Dolphin (no weights)" }
+  if($hasMistral){ Add-Content -Path $ComposeF -Value $composeVLLM_M } else { Warn "Skipping Mistral (no weights)" }
+  if($hasVenice ){ Add-Content -Path $ComposeF -Value $composeVLLM_V } else { Warn "Skipping Venice (no weights)" }
+} else {
+  if($hasDolphin){ Add-Content -Path $ComposeF -Value $composeLLCPP_D } else { Warn "Skipping Dolphin (no weights)" }
+  if($hasMistral){ Add-Content -Path $ComposeF -Value $composeLLCPP_M } else { Warn "Skipping Mistral (no weights)" }
+  if($hasVenice ){ Add-Content -Path $ComposeF -Value $composeLLCPP_V } else { Warn "Skipping Venice (no weights)" }
+}
+
+# -------------------
+# Docker Desktop start
+# -------------------
+function Start-DockerDesktop {
+  $exe="C:\Program Files\Docker\Docker\Docker Desktop.exe"
+  if(-not (Get-Process -Name "Docker Desktop" -ErrorAction SilentlyContinue)){
+    if(Test-Path $exe){ Start-Process $exe | Out-Null; Info "Starting Docker Desktop..." }
+    else{ throw "Docker Desktop not found at $exe" }
+  } else { Info "Docker Desktop already running" }
+}
+function Wait-Docker {
+  Info "Waiting for Docker engine..."
+  for($i=0;$i -lt 60;$i++){
+    try {
+      $v = docker version --format '{{.Server.Os}}' 2>$null
+      if($LASTEXITCODE -eq 0 -and $v){ Info "Docker engine OS: $v"; return }
+    } catch {}
+    Start-Sleep 2
+  }
+  throw "Docker engine not responding"
+}
+
+Start-DockerDesktop
+Wait-Docker
+
+# -------------------
+# Pull images
+# -------------------
+Info "Pulling images"
+docker pull qdrant/qdrant:latest | Out-Null
+if($ModelFormat -eq 'safetensors' -and ($hasDolphin -or $hasMistral -or $hasVenice)){
+  docker pull vllm/vllm-openai:latest | Out-Null
+}
+if($ModelFormat -eq 'gguf' -and ($hasDolphin -or $hasMistral -or $hasVenice)){
+  docker pull ghcr.io/ggerganov/llama.cpp:server | Out-Null
+}
+
+# -------------------
+# Up compose
+# -------------------
+Info "Starting compose"
+Push-Location $ComposeD
+docker compose -f .\docker-compose.core.yml up -d
+Pop-Location
+
+Info "Container status:"
+docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+
+# -------------------
+# Orchestrator app
+# -------------------
+$reqTxt = @"
+flask==3.0.0
+requests==2.32.3
+pyyaml==6.0.2
+"@
+New-IfMissing (Join-Path $ROOT 'requirements.txt') $reqTxt
+
+$appPy = @"
+import json, requests, yaml
+from flask import Flask, request, Response
+
+CFG = yaml.safe_load(open('configs/agent.yaml', 'r', encoding='utf-8'))
+ROUTER = yaml.safe_load(open(CFG['router'], 'r', encoding='utf-8'))
+
+def classify(text):
+    needs_tools = any(k in text.lower() for k in ['open', 'click', 'run', 'shell', 'browser', 'pdf', 'ocr'])
+    tokens = len(text.split())
+    is_plan = text.strip().startswith('[PLAN]')
+    is_crit = text.strip().startswith('[CRITIC]')
+    if tokens < 1200 and not needs_tools: return 'dolphin'
+    if needs_tools: return 'mistral'
+    if is_plan or is_crit: return 'venice'
+    return 'mistral'
+
+def call_openai_compat(endpoint, model, prompt, max_tokens=256):
+    # Supports either vLLM OpenAI API (/v1/*) or llama.cpp server's /completion non-OpenAI format?
+    # We use OpenAI-style for vLLM. For llama.cpp we switch to /completion.
+    if endpoint.endswith('/v1'):
+        url = f'{endpoint}/chat/completions'
+        payload = {'model': model, 'messages':[{'role':'user','content':prompt}], 'max_tokens': max_tokens}
+        r = requests.post(url, json=payload, timeout=60)
+        r.raise_for_status()
+        return r.json()['choices'][0]['message']['content']
+    else:
+        # llama.cpp server (non-OpenAI)
+        # POST /completion  { "prompt": "...", "n_predict": max_tokens }
+        url = endpoint.replace('/v1','')
+        url = url.rstrip('/') + '/completion'
+        payload = {'prompt': prompt, 'n_predict': max_tokens}
+        r = requests.post(url, json=payload, timeout=60)
+        r.raise_for_status()
+        data = r.json()
+        return data.get('content', data.get('choices',[{'text':''}])[0].get('text',''))
+
+app = Flask(__name__)
+
+@app.post('/chat')
+def chat():
+    data = request.get_json(force=True)
+    user = data.get('message','')
+    which = classify(user)
+    cfg = ROUTER['models'][which]
+    out = call_openai_compat(cfg['endpoint'], cfg['name'], user, 400)
+    return Response(out, mimetype='text/plain')
+
+if __name__ == '__main__':
+    app.run('0.0.0.0', 8081)
+"@
+New-IfMissing (Join-Path $OrchD 'app.py') $appPy
+
+Info "Preparing Python venv"
+$venv = Join-Path $ROOT '.venv'
+if(-not (Test-Path $venv)){ python -m venv $venv }
+& "$venv\Scripts\python.exe" -m pip install -r (Join-Path $ROOT 'requirements.txt') | Out-Null
+Info "Starting orchestrator (new window)"
+Start-Process powershell "-NoExit -Command `"cd $ROOT; `"$venv\Scripts\python.exe`" `"$OrchD\app.py`"`"
+
+# -------------------
+# Health checks
+# -------------------
+function Try-IWR($url,$method="GET",$body=$null){
+  try{
+    if($method -eq "POST"){
+      return Invoke-WebRequest -UseBasicParsing -Uri $url -Method Post -Headers @{ "Content-Type"="application/json"} -Body $body
+    } else {
+      return Invoke-WebRequest -UseBasicParsing -Uri $url
+    }
+  } catch { return $null }
+}
+
+Info "Probing endpoints"
+$okQ=$false; for($i=0;$i -lt 15;$i++){ if(Try-IWR "http://localhost:6333/collections"){ $okQ=$true; break } Start-Sleep 2 }
+if($okQ){ Info "Qdrant OK" } else { Warn "Qdrant not responding" }
+
+# Probe model endpoints according to chosen backend
+if($ModelFormat -eq 'safetensors'){
+  if($hasDolphin){ if(Try-IWR "http://localhost:8001/v1/models"){ Info "Dolphin OK" } else { Warn "Dolphin not responding" } }
+  if($hasMistral){ if(Try-IWR "http://localhost:8002/v1/models"){ Info "Mistral OK" } else { Warn "Mistral not responding" } }
+  if($hasVenice ){ if(Try-IWR "http://localhost:8003/v1/models"){ Info "Venice OK" } else { Warn "Venice not responding" } }
+} else {
+  if($hasDolphin){ if(Try-IWR "http://localhost:8001/health"){ Info "Dolphin OK" } else { Warn "Dolphin not responding" } }
+  if($hasMistral){ if(Try-IWR "http://localhost:8002/health"){ Info "Mistral OK" } else { Warn "Mistral not responding" } }
+  if($hasVenice ){ if(Try-IWR "http://localhost:8003/health"){ Info "Venice OK" } else { Warn "Venice not responding" } }
+}
+
+$body = '{ "message": "hello" }'
+$r = Try-IWR "http://localhost:8081/chat" "POST" $body
+if($r){ Info ("Orchestrator OK -> " + ($r.Content | Out-String).Trim()) } else { Warn "Orchestrator not responding" }
+
+Info "Done."
+
